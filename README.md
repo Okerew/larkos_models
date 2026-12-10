@@ -434,6 +434,8 @@ Then just compile the neural_web.c and run the main.py file normally `python mai
 | Path | What |
 |---|---|
 | `main.py` | Entry point, runs training loop then inference |
+| `larkos_api.py` | FastAPI service: Larkos as LLM memory (port 8420) |
+| `larkos_openai_frontend.py` | OpenAI-compatible chat API (port 8421): a normal upstream LLM answers, Larkos is its memory via tools |
 | `modules/` | Python core: config, model, training, runner, checkpointing, data pipeline |
 | `modules/backend/` | Reflection, identity, memory, motivation, imagination, decision paths |
 | `modules/fusion_mechanism/` | C extension for neural fusion |
@@ -462,6 +464,7 @@ I generally recommended training the model by first using the testing feature
 then combining the test checkpoints and starting training from there.
 You could also try after that running training normally than doing inference saving
 outputs/inputs from inference and then again some like 3 training steps that would probably work good with the model.
+Then you can use the ready model with the api's.
 
 Cuda is recommended.
 

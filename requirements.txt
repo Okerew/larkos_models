@@ -2,4 +2,8 @@ numpy
 sentence-transformers
 pyarrow
 datasets
+fastapi
+uvicorn
+openai
+python-dotenv
 bitsandbytes
