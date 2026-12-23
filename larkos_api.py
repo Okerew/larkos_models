@@ -2,7 +2,7 @@
 lets any LLM use Larkos as a persistent memory substrate.
 
 Run from the project root (paths in the service are relative):
-    uvicorn larkos_api:app --host 100.74.214.36 --port 8420 --workers 1
+    uvicorn larkos_api:app --host 127.0.0.1 --port 8420 --workers 1
 
 Exactly one worker: the C backend is a ctypes .so singleton and the
 service serialises every call behind one lock, so extra workers would
@@ -1140,7 +1140,7 @@ def index() -> dict:
             "GET  /docs               Swagger UI",
         ],
         "run": (
-            "uvicorn larkos_api:app --host 100.74.214.36 "
+            "uvicorn larkos_api:app --host 127.0.0.1 "
             "--port 8420 --workers 1 (from the project root)"
         ),
     }

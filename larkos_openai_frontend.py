@@ -23,14 +23,14 @@ Tool routing:
 
 This process holds NO model of its own: every Larkos tool call
 and the per-turn memory injection go over HTTP to the larkos_api
-server (LARKOS_API_BASE, default http://100.74.214.36:8420). The old
+server (LARKOS_API_BASE, default http://127.0.0.1:8420). The old
 in-process get_service() here silently built a SECOND full Larkos
 stack - model, heads, 2.3 GB C-side memory - next to the one the
 api process already owns, which is what kept exploding memory.
 
 Run from the project root, next to larkos_api.py:
     uvicorn larkos_openai_frontend:app \
-        --host 100.74.214.36 --port 8421 --workers 1
+        --host 127.0.0.1 --port 8421 --workers 1
 
 Environment:
     OPENAI_API_KEY          required, upstream provider key
@@ -39,7 +39,7 @@ Environment:
     LARKOS_FRONTEND_MODEL    upstream model name,
                             default "gpt-4o-mini"
     LARKOS_API_BASE         larkos_api url,
-                            default http://100.74.214.36:8420
+                            default http://127.0.0.1:8420
     LARKOS_MAX_TOOL_ROUNDS   starting tool-round budget per
                              request, default 8; the model can
                              top it up itself via the native
@@ -95,7 +95,7 @@ and an autonomy preamble. See Documents/self_prompt_mechanism.md.
 
 Example with the plain OpenAI SDK:
     from openai import OpenAI
-    c = OpenAI(base_url="http://100.74.214.36:8421/v1", api_key="x")
+    c = OpenAI(base_url="http://127.0.0.1:8421/v1", api_key="x")
     r = c.chat.completions.create(
         model="larkos",
         messages=[{"role": "user", "content": "hi, remember this: ..."}],
@@ -165,7 +165,7 @@ _UPSTREAM_MAX_RETRIES = int(
 )
 _DISCONNECT_POLL_S = 0.5
 _API_BASE = os.environ.get(
-    "LARKOS_API_BASE", "http://100.74.214.36:8420"
+    "LARKOS_API_BASE", "http://127.0.0.1:8420"
 )
 
 # tool results ride back to the upstream model as plain strings;
@@ -1646,11 +1646,11 @@ def index() -> dict:
         ],
         "run": (
             "uvicorn larkos_openai_frontend:app "
-            "--host 100.74.214.36 --port 8421 --workers 1"
+            "--host 127.0.0.1 --port 8421 --workers 1"
         ),
         "note": (
             "any OpenAI client works: point base_url at "
-            "http://100.74.214.36:8421/v1, model name is ignored. "
+            "http://127.0.0.1:8421/v1, model name is ignored. "
             "larkos_* tools execute here, registered external "
             "tools come back as tool_calls for the client to run"
         ),
