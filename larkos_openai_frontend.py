@@ -23,14 +23,14 @@ Tool routing:
 
 This process holds NO model of its own: every Larkos tool call
 and the per-turn memory injection go over HTTP to the larkos_api
-server (LARKOS_API_BASE, default http://127.0.0.1:8420). The old
+server (LARKOS_API_BASE, default http://100.74.214.36:8420). The old
 in-process get_service() here silently built a SECOND full Larkos
 stack - model, heads, 2.3 GB C-side memory - next to the one the
 api process already owns, which is what kept exploding memory.
 
 Run from the project root, next to larkos_api.py:
     uvicorn larkos_openai_frontend:app \
-        --host 127.0.0.1 --port 8421 --workers 1
+        --host 100.74.214.36 --port 8421 --workers 1
 
 Environment:
     OPENAI_API_KEY          required, upstream provider key
@@ -39,7 +39,7 @@ Environment:
     LARKOS_FRONTEND_MODEL    upstream model name,
                             default "gpt-4o-mini"
     LARKOS_API_BASE         larkos_api url,
-                            default http://127.0.0.1:8420
+                            default http://100.74.214.36:8420
     LARKOS_MAX_TOOL_ROUNDS   starting tool-round budget per
                              request, default 8; the model can
                              top it up itself via the native
@@ -95,7 +95,7 @@ and an autonomy preamble. See Documents/self_prompt_mechanism.md.
 
 Example with the plain OpenAI SDK:
     from openai import OpenAI
-    c = OpenAI(base_url="http://127.0.0.1:8421/v1", api_key="x")
+    c = OpenAI(base_url="http://100.74.214.36:8421/v1", api_key="x")
     r = c.chat.completions.create(
         model="larkos",
         messages=[{"role": "user", "content": "hi, remember this: ..."}],
@@ -165,7 +165,7 @@ _UPSTREAM_MAX_RETRIES = int(
 )
 _DISCONNECT_POLL_S = 0.5
 _API_BASE = os.environ.get(
-    "LARKOS_API_BASE", "http://127.0.0.1:8420"
+    "LARKOS_API_BASE", "http://100.74.214.36:8420"
 )
 
 # tool results ride back to the upstream model as plain strings;
@@ -559,6 +559,10 @@ def _hit_line(h: dict) -> str:
 def _system_message(messages: list[dict], autonomous: bool = False) -> dict:
     parts = [
         _USAGE,
+        f"Today is {time.strftime('%Y-%m-%d', time.gmtime())} (UTC). "
+        "Memory hits carry recorded_at and age - for questions about "
+        "the latest or most recent event, trust the newest relevant "
+        "hit, not the most similar one.",
         "You have a persistent memory service (Larkos) exposed as "
         "function tools. Its model is separate from you - think of "
         "it as a long-term memory store you can query and grow.\n\n"
@@ -577,21 +581,30 @@ def _system_message(messages: list[dict], autonomous: bool = False) -> dict:
         "conversation, so its result arrives on a LATER turn, "
         "never inside this request.\n\n"
         "Native tools:\n"
-        "- larkos_memorize(text): store one durable fact or "
-        "experience as a plain self-contained sentence. Recall "
-        "matches by meaning, not keywords. A duplicate_of field in "
-        "the response means essentially this text was already "
-        "stored (it is written again anyway).\n"
+        "- larkos_memorize(text): store ONE atomic fact or "
+        "experience as a plain self-contained sentence - one topic "
+        "per call, never a multi-topic paragraph. Recall matches "
+        "by meaning, not keywords. A duplicate_of field means "
+        "essentially this text was already stored (written again "
+        "anyway); a supersedes field means an older same-template "
+        "copy (same sentence, other date) was retired in favor of "
+        "this one.\n"
         "- larkos_recall(query, top_k, mode, tier): search memory "
-        "by meaning. mode is 'embedding' (semantic, default) or "
-        "'state'; tier optionally filters short/medium/long term. "
-        "Hits carry age and text_provenance - 'possible_mismatch' "
-        "means the text-to-entry join survived a reload and may "
-        "attach the wrong text, treat it as a lead, not a quote.\n"
+        "by meaning, ranked by similarity blended with recency and "
+        "importance - fresh evidence outranks old template twins. "
+        "mode is 'embedding' (semantic, default) or 'state' (state compares raw network snapshots, not text "
+        "meaning - hits are state-neighbors, not semantic matches); "
+        "tier "
+        "optionally filters short/medium/long term. Hits carry age "
+        "and text_provenance - 'possible_mismatch' means the "
+        "text-to-entry join survived a reload and may attach the "
+        "wrong text, treat it as a lead, not a quote.\n"
         "- larkos_check_consistency(claim, top_k): does memory "
         "already support this claim? Verdicts: supported / related "
-        "/ unsupported / no_memory. It judges similarity, not "
-        "truth.\n"
+        "/ unsupported / no_memory / contradicted_by_newer. The "
+        "last one means a same-template memory carries a LATER "
+        "date than the claim - prefer the newer date. Otherwise it "
+        "judges similarity, not truth.\n"
         "- larkos_infer(text, steps): run the Larkos model forward "
         "on a text, returns its readout plus fused-vector stats.\n"
         "- larkos_train(texts, epochs): fine-tune the live model "
@@ -599,7 +612,8 @@ def _system_message(messages: list[dict], autonomous: bool = False) -> dict:
         "state is backed up in backups/).\n"
         "- larkos_memory_status(): tier counts, journal size, "
         "entries_with_text (how many memory entries actually have "
-        "journal text) and highest-importance entries.\n"
+        "journal text), journal_only_entries (journal texts with "
+        "no live tier slot) and highest-importance entries.\n"
         "- larkos_memory_locate(timestamp): list every tier slot "
         "carrying that step key. Duplicates are legal after training "
         "reloads and all are reported; call this before a hygiene "
@@ -1632,11 +1646,11 @@ def index() -> dict:
         ],
         "run": (
             "uvicorn larkos_openai_frontend:app "
-            "--host 127.0.0.1 --port 8421 --workers 1"
+            "--host 100.74.214.36 --port 8421 --workers 1"
         ),
         "note": (
             "any OpenAI client works: point base_url at "
-            "http://127.0.0.1:8421/v1, model name is ignored. "
+            "http://100.74.214.36:8421/v1, model name is ignored. "
             "larkos_* tools execute here, registered external "
             "tools come back as tool_calls for the client to run"
         ),

@@ -117,6 +117,9 @@ class LarkosService:
         self.runner = LarkosRunner(self.backend)
         self.reminiscence = Reminiscence(self.runner)
         self.organ = Organ(self)
+        # the runner just loaded memory.bin + journal from disk, so
+        # every join is post-hoc until vector agreement proves it
+        self.reminiscence.verify_joins()
 
     def hygiene_locate(self, timestamp: int) -> dict:
         with self.lock:
@@ -182,6 +185,13 @@ class LarkosService:
             return self.reminiscence.check_consistency(
                 claim, top_k=top_k
             )
+    def verify_joins(self) -> dict:
+        with self.lock:
+            return self.reminiscence.verify_joins()
+
+    def dedupe_templates(self, dry_run: bool = False) -> dict:
+        with self.lock:
+            return self.reminiscence.dedupe_templates(dry_run=dry_run)
 
     def infer(self, text: str, steps: int = 1) -> dict:
         steps = max(1, min(int(steps), 10))
@@ -282,6 +292,16 @@ class LarkosService:
                 1 for _, ts, _ in metas
                 if memory_journal.get(ts) is not None
             )
+            # the other direction of the same join: journal texts
+            # whose step finds no tier slot. They are reported apart
+            # so a journal growing past the live memory (ghosts) is
+            # visible instead of silently inflating recall's corpus
+            meta_steps = {ts for _, ts, _ in metas}
+            journal_only = sum(
+                1 for step, _ in
+                memory_journal.entries_with_embeddings()
+                if step not in meta_steps
+            )
             top = []
             for level, ts, imp in ranked[:10]:
                 text = memory_journal.get(ts)
@@ -302,6 +322,7 @@ class LarkosService:
                 ),
                 "memory_entries":  len(metas),
                 "entries_with_text": joined,
+                "journal_only_entries": journal_only,
                 "top_entries":    top,
             }
 
@@ -384,6 +405,7 @@ class LarkosService:
         # pre-training weights and serving it would hide the training.
         self.runner = LarkosRunner(self.backend, use_ema=use_ema)
         self.reminiscence = Reminiscence(self.runner)
+        self.reminiscence.verify_joins()
         return "ema" if use_ema else "live"
 
     def _tier_counts(self) -> dict:

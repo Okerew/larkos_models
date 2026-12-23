@@ -2,7 +2,7 @@
 lets any LLM use Larkos as a persistent memory substrate.
 
 Run from the project root (paths in the service are relative):
-    uvicorn larkos_api:app --host 127.0.0.1 --port 8420 --workers 1
+    uvicorn larkos_api:app --host 100.74.214.36 --port 8420 --workers 1
 
 Exactly one worker: the C backend is a ctypes .so singleton and the
 service serialises every call behind one lock, so extra workers would
@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from modules.memory_service import get_service
+from modules.organ_state import OrganError
 
 
 @asynccontextmanager
@@ -222,6 +223,24 @@ def check_consistency(req: ConsistencyRequest) -> dict:
     return get_service().check_consistency(req.claim, top_k=req.top_k)
 
 
+class DedupeRequest(BaseModel):
+    dry_run: bool = False
+
+
+@app.post("/memory/verify")
+def memory_verify() -> dict:
+    # re-embed journal texts and compare against slot vectors:
+    # upgrades post-reload possible_mismatch joins it can prove
+    return get_service().verify_joins()
+
+
+@app.post("/admin/dedupe")
+def admin_dedupe(req: DedupeRequest) -> dict:
+    # collapse legacy same-template twins (same sentence, other
+    # date) onto the newest copy; dry_run=true only reports
+    return get_service().dedupe_templates(dry_run=req.dry_run)
+
+
 @app.post("/memory/hygiene/locate")
 def hygiene_locate(req: HygieneLocateRequest) -> dict:
     return get_service().hygiene_locate(req.timestamp)
@@ -249,7 +268,10 @@ def train(req: TrainRequest) -> dict:
 
 @app.get("/memory/status")
 def memory_status() -> dict:
-    return get_service().memory_status()
+    res = get_service().memory_status()
+    from modules.memory_journal import entry_count
+    res["journal_entries"] = entry_count()
+    return res
 
 
 @app.post("/wm/workspace")
@@ -502,13 +524,16 @@ _NATIVE_TOOLS = [
             "name": "larkos_memorize",
             "description": (
                 "Store a fact or experience in Larkos persistent "
-                "memory. Write it as one plain self-contained "
-                "sentence; recall matches by meaning, not keywords. "
-                "If nearly the same text is already stored, the "
-                "response includes duplicate_of (original step and "
-                "similarity) - the new entry is written anyway, so "
-                "prefer checking before memorizing the same fact "
-                "twice."
+                "memory. Write it as ONE plain self-contained "
+                "sentence about ONE topic; recall matches by "
+                "meaning, not keywords. If nearly the same text is "
+                "already stored, the response includes duplicate_of "
+                "(original step and similarity) - the new entry is "
+                "written anyway, so prefer checking before "
+                "memorizing the same fact twice. If a same-template "
+                "copy with a different date exists, the response "
+                "includes supersedes and the old entry stops "
+                "surfacing in recall."
             ),
             "parameters": {
                 "type": "object",
@@ -528,16 +553,24 @@ _NATIVE_TOOLS = [
             "name": "larkos_recall",
             "description": (
                 "Search persistent memory for entries related to a "
-                "query. Returns the closest matches with similarity, "
+                "query. Candidates are picked by cosine, then "
+                "reranked by similarity + recency + importance, so "
+                "fresh evidence outranks old template twins. "
+                "Returns matches with similarity, composite score, "
                 "tier (short/medium/long term), importance, age "
                 "(wall-clock), text and text_provenance "
                 "('journal' = text stored with the entry, "
+                "'journal (verified)' = post-reload join confirmed "
+                "by vector agreement, "
                 "'possible_mismatch' = text/tier attached by an "
                 "integer-key join that could be wrong after a "
                 "memory reload, 'placeholder' = no text recorded). "
                 "Also reports how many entries were scanned and the "
                 "best similarity, so an empty hit list distinguishes "
-                "'nothing stored' from 'search missed'."
+                "'nothing stored' from 'search missed'. mode "
+                "'state' matches raw network snapshots, not text "
+                "meaning (state-neighbors, not semantic matches) - "
+                "use 'embedding' for meaning."
             ),
             "parameters": {
                 "type": "object",
@@ -577,10 +610,14 @@ _NATIVE_TOOLS = [
             "description": (
                 "Check whether a claim is consistent with what "
                 "Larkos already remembers. Verdicts: supported / "
-                "related / unsupported / no_memory, plus "
-                "supporting_hits / related_hits counts over the "
-                "whole top_k, not just the best match. The tool "
-                "judges similarity to stored memory, not truth."
+                "related / unsupported / no_memory / "
+                "contradicted_by_newer, plus supporting_hits / "
+                "related_hits counts over the whole top_k, not just "
+                "the best match. contradicted_by_newer means a "
+                "same-template memory carries a LATER date than "
+                "the claim (newer_hits attached) - prefer the newer "
+                "date. Otherwise the tool judges similarity to "
+                "stored memory, not truth."
             ),
             "parameters": {
                 "type": "object",
@@ -664,8 +701,10 @@ _NATIVE_TOOLS = [
                 "Report memory tier counts, journal size, how many "
                 "memory entries actually have journal text "
                 "(entries_with_text - a low number means the "
-                "journal/memory pairing is broken) and the "
-                "highest-importance entries with their texts. "
+                "journal/memory pairing is broken), how many "
+                "journal texts have no live tier slot "
+                "(journal_only_entries) and the highest-importance "
+                "entries with their texts. "
                 "Served by GET /memory/status (no request body)."
             ),
             "parameters": {
@@ -1101,7 +1140,7 @@ def index() -> dict:
             "GET  /docs               Swagger UI",
         ],
         "run": (
-            "uvicorn larkos_api:app --host 127.0.0.1 "
+            "uvicorn larkos_api:app --host 100.74.214.36 "
             "--port 8420 --workers 1 (from the project root)"
         ),
     }

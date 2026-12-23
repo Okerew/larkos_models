@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 import torch
 
@@ -401,6 +403,29 @@ RELATED_SIM = 0.45
 # by its own rules), but the response names the original entry so
 # the caller is not blindly piling up identical embeddings.
 DUPLICATE_SIM = 0.97
+
+# Composite recall ranking (retrieve-then-rerank). Stage 1 keeps the
+# RECALL_RERANK_POOL best cosine candidates over the whole journal,
+# stage 2 re-scores them with similarity + exponential recency +
+# importance, so a fresh fact outranks an old template twin even
+# when the twin phrases the topic better. Entries without a
+# wall-clock time fall back to pure similarity.
+RECENCY_TAU_DAYS = float(os.environ.get("LARKOS_RECENCY_TAU", "45"))
+RECALL_W_SIM        = 0.70
+RECALL_W_RECENCY    = 0.20
+RECALL_W_IMPORTANCE = 0.10
+RECALL_RERANK_POOL  = 50
+
+# Date-normalized cosine at/above this means "same sentence, other
+# date" - memorize collapses such template twins onto the newest
+# copy (the old journal entry is marked superseded and stops
+# surfacing in recall).
+TEMPLATE_SIM = 0.90
+
+# Re-embedded journal text vs the C-side slot vector (folded to
+# MEMORY_VECTOR_SIZE): agreement at/above this upgrades a
+# post-reload join from possible_mismatch to "journal (verified)".
+VERIFY_SIM = 0.90
 
 WM_POOL_CAPACITY = 8
 WM_TASK_CAP = 2
