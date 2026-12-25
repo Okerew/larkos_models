@@ -106,11 +106,13 @@ import asyncio
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from pathlib import Path
 
 # .env next to the project root, optional - plain environment
 # variables always win over the file
@@ -127,6 +129,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from openai import OpenAI
 
 from larkos_api import _NATIVE_TOOLS, _USAGE
+from modules.config import SWITCHBOARD_JOURNAL_TEMPLATE
 from modules.selfprompt import (
     SelfPromptController,
     SelfPromptPolicy,
@@ -141,6 +144,15 @@ _UPSTREAM_BASE_URL = os.environ.get(
 )
 _UPSTREAM_MODEL = os.environ.get(
     "LARKOS_FRONTEND_MODEL", "z-ai/glm-5.3-flash:batch"
+)
+# switchboard: one Aster, two volumes - daily voice by default,
+# strong voice only on the model's own escalation or @hard
+_STRONG_MODEL = os.environ.get(
+    "LARKOS_STRONG_MODEL", "moonshotai/kimi-k3.1-pro"
+)
+_ROUTES_FILE = os.environ.get(
+    "LARKOS_ROUTES_FILE",
+    str(Path(__file__).parent / "data" / "routes.jsonl"),
 )
 _MAX_TOOL_ROUNDS = int(os.environ.get("LARKOS_MAX_TOOL_ROUNDS", "8"))
 # self-escalation backstop: larkos_extend_budget can raise the
@@ -165,7 +177,7 @@ _UPSTREAM_MAX_RETRIES = int(
 )
 _DISCONNECT_POLL_S = 0.5
 _API_BASE = os.environ.get(
-    "LARKOS_API_BASE", "http://127.0.0.1:8420"
+    "LARKOS_API_BASE", "http://127.0.0.1.36:8420"
 )
 
 # tool results ride back to the upstream model as plain strings;
@@ -676,7 +688,25 @@ def _system_message(messages: list[dict], autonomous: bool = False) -> dict:
         "operation; the reason is required and logged. Call it in a "
         "round of its own: never batch it with client-executed "
         "(external) tools such as open_terminal or get_current_time, "
-        "because a round handed to the chat client cannot see it.\n\n"
+        "because a round handed to the chat client cannot see it.\n"
+        "- larkos_switchboard(action, reason, ws, letter): the "
+        "dual-voice router, honored by the frontend loop itself. "
+        "YOU decide when a task is too hard for the daily voice - "
+        "no organ, threshold or error signal decides for you; the "
+        "error organ is advisory evidence, never a switch. "
+        "Protocol: (1) write the exact intermediate state to "
+        "larkos_wm_workspace slots (importance >= 0.5) and commit "
+        "durable facts; (2) summarize a consult letter (task, done, "
+        "uncertain, why hard, what counts as done); (3) call "
+        "action='escalate' with reason (one clause), ws and letter. "
+        "The strong voice takes over THIS request with the "
+        "workspace and your core rulings recalled, and stays until "
+        "action='release' closes the hard subtask. The router "
+        "appends the [SWITCHBOARD: ...] marker to the reply and "
+        "journals the mode change - never write the marker "
+        "yourself. The user can force voices with @hard / @easy. "
+        "Escalate for difficulty, never for comfort; every "
+        "escalation names its reason out loud.\n\n"
         "How to behave:\n"
         "- The memories injected into this message are found by "
         "searching your LITERAL latest user text, once, top-"
@@ -1156,9 +1186,313 @@ def _apply_self_prompt(controller: SelfPromptController, args: dict):
     return _self_prompt_result(act, controller), follow_up
 
 
-def _upstream_completion(convo: list[dict], control, tools=None):
+_SB_MARKER_RE = re.compile(
+    r"\[SWITCHBOARD:\s*(ESCALATE|RELEASE)"
+    r'(?:\s+reason="([^"]*)")?(?:\s+ws=(\d+))?\s*\]'
+)
+_SB_HARD_RE = re.compile(r"@hard\b", re.IGNORECASE)
+_SB_EASY_RE = re.compile(r"@easy\b", re.IGNORECASE)
+_SB_RULINGS_QUERY = "Aster core rulings identity doctrine"
+
+
+def _sb_text(m: dict) -> str:
+    c = m.get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return " ".join(
+            p.get("text", "") for p in c if isinstance(p, dict)
+        )
+    return ""
+
+
+def _switchboard_state(messages: list[dict]) -> dict:
+    # markers ride in assistant replies only - a user quoting the
+    # protocol must not flip the voice
+    state = {"voice": "daily", "ws": None, "reason": ""}
+    for m in messages:
+        if m.get("role") != "assistant":
+            continue
+        for match in _SB_MARKER_RE.finditer(_sb_text(m)):
+            event, reason, ws = match.groups()
+            if event == "ESCALATE":
+                state = {
+                    "voice": "strong",
+                    "ws": int(ws) if ws else None,
+                    "reason": reason or "",
+                }
+            else:
+                state = {"voice": "daily", "ws": None, "reason": ""}
+    return state
+
+
+def _sb_route_log(
+    event: str, reason: str, ws, voice: str, latency_ms: int,
+    turn_id: str,
+) -> None:
+    ledger_append(_ROUTES_FILE, {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "turn_id": turn_id,
+        "event": event,
+        "reason": reason,
+        "ws": ws,
+        "voice": voice,
+        "latency_ms": latency_ms,
+    })
+
+
+def _sb_journal(event: str, voice: str, reason: str, ws) -> None:
+    text = SWITCHBOARD_JOURNAL_TEMPLATE.format(
+        event=event, voice=voice, reason=reason or "-",
+        ws="-" if ws is None else ws,
+    )
+    try:
+        _api_post("/journal/record", {"text": text}, timeout=30.0)
+    except Exception as e:
+        # a mode change must be auditable even when memory is down
+        _log.warning("switchboard journal write failed: %s", e)
+
+
+class _Switchboard:
+    """Per-request voice state: escalation is the model's decision
+    via larkos_switchboard, @hard/@easy are the user's override.
+    Every fault falls back to the daily voice."""
+
+    def __init__(
+        self, messages: list[dict], turn_id: str, control=None
+    ):
+        state = _switchboard_state(messages)
+        self.voice = state["voice"]
+        self.ws = state["ws"]
+        self.reason = state["reason"]
+        self.turn_id = turn_id
+        self.control = control
+        self.events: list[dict] = []
+        user_text = _last_user_text(messages)
+        if _SB_HARD_RE.search(user_text):
+            if self.voice != "strong":
+                self.voice = "strong"
+                self.reason = "manual @hard"
+                self._record(
+                    "escalate", "manual @hard", self.ws, "strong"
+                )
+        elif _SB_EASY_RE.search(user_text):
+            if self.voice == "strong":
+                self._record(
+                    "release", "manual @easy", self.ws, "daily"
+                )
+                self.voice = "daily"
+                self.ws = None
+                self.reason = ""
+
+    def model(self) -> str:
+        return (
+            _STRONG_MODEL if self.voice == "strong"
+            else _UPSTREAM_MODEL
+        )
+
+    def _record(self, event, reason, ws, voice, latency_ms=0):
+        self.events.append(
+            {"event": event, "reason": reason, "ws": ws}
+        )
+        if event != "release":
+            _sb_route_log(
+                event, reason, ws, voice, latency_ms, self.turn_id
+            )
+        _sb_journal(event, voice, reason, ws)
+
+    def handle(self, args: dict):
+        action = str(args.get("action") or "").strip().lower()
+        if action == "escalate":
+            return self.escalate(args)
+        if action == "release":
+            return self.release(args)
+        return {
+            "error": f"unknown action: {action} (escalate | release)"
+        }, None
+
+    def escalate(self, args: dict):
+        reason = " ".join(str(args.get("reason") or "").split())
+        if not reason:
+            return {
+                "error": (
+                    "reason is required: name the difficulty out "
+                    "loud, one clause"
+                ),
+            }, None
+        if self.voice == "strong":
+            return {
+                "status": "already_strong",
+                "note": "the strong voice is already active",
+            }, None
+        ws = args.get("ws")
+        try:
+            ws = int(ws) if ws is not None else None
+        except (TypeError, ValueError):
+            ws = None
+        if ws is None:
+            return {
+                "error": (
+                    "ws is required: allocate a wm_workspace, write "
+                    "the exact intermediate state (importance >= "
+                    "0.5), commit durable facts, then escalate "
+                    "with its workspace_id"
+                ),
+            }, None
+        letter = str(args.get("letter") or "").strip()
+        t0 = time.monotonic()
+        slots = self._retrieve(ws, letter or reason)
+        rulings = self._rulings()
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        self.voice = "strong"
+        self.ws = ws
+        self.reason = reason
+        self._record("escalate", reason, ws, "strong", latency_ms)
+        injection = self._handoff_text(ws, letter, slots, rulings)
+        return {
+            "status": "escalated",
+            "voice": "strong",
+            "ws": ws,
+            "note": (
+                "Strong voice active from the next round. Continue "
+                "the same task; call larkos_switchboard with "
+                "action='release' when the hard subtask closes."
+            ),
+        }, injection
+
+    def release(self, args: dict):
+        if self.voice != "strong":
+            return {
+                "status": "already_daily",
+                "note": "the daily voice is already active",
+            }, None
+        reason = " ".join(str(args.get("reason") or "").split())
+        reason = reason or "hard subtask closed"
+        self._record("release", reason, self.ws, "daily")
+        self.voice = "daily"
+        self.ws = None
+        self.reason = ""
+        return {
+            "status": "released",
+            "voice": "daily",
+            "note": "Daily voice active from the next round.",
+        }, None
+
+    def fail_open(self, err) -> None:
+        _log.warning(
+            "strong voice failed, daily continues: %s", err
+        )
+        reason = f"strong voice unavailable: {err}"[:200]
+        self._record("fail_open", reason, self.ws, "daily")
+        self.voice = "daily"
+        self.ws = None
+        self.reason = ""
+
+    def _retrieve(self, ws: int, query: str) -> list[dict]:
+        try:
+            res = _api_post(
+                "/wm/workspace",
+                {
+                    "op": "retrieve",
+                    "workspace_id": ws,
+                    "query": query,
+                    "k": 8,
+                },
+                control=self.control,
+            )
+            return res.get("hits") or []
+        except Exception as e:
+            _log.warning("switchboard retrieve failed: %s", e)
+            return []
+
+    def _rulings(self) -> list[dict]:
+        try:
+            res = _recall_over_api(_SB_RULINGS_QUERY, 3)
+        except Exception as e:
+            _log.warning("switchboard rulings recall failed: %s", e)
+            return []
+        if res is None:
+            return []
+        return res.get("hits") or []
+
+    def _handoff_text(self, ws, letter, slots, rulings) -> str:
+        lines = [
+            "[switchboard handoff] You are the STRONG voice of the "
+            "same Aster - one identity, two volumes. Continue the "
+            "same task in this same thread; do not restart it.",
+        ]
+        if rulings:
+            lines.append(
+                "Core rulings (identity handshake):\n"
+                + "\n".join(_hit_line(h) for h in rulings)
+            )
+        if letter:
+            lines.append(
+                "Consult letter from the daily voice:\n" + letter
+            )
+        if ws is not None:
+            if slots:
+                slot_lines = "\n".join(
+                    f"- {h.get('label', '?')} "
+                    f"(importance {h.get('importance', 0)}): "
+                    f"{h.get('text', '')}"
+                    for h in slots
+                )
+                lines.append(
+                    f"Exact workspace state (ws={ws}):\n"
+                    f"{slot_lines}"
+                )
+            else:
+                lines.append(
+                    f"Workspace ws={ws} retrieval returned nothing "
+                    "- recover the state with larkos_wm_workspace "
+                    "replay or larkos_recall before relying on it."
+                )
+        lines.append(
+            "When the hard subtask closes, call larkos_switchboard "
+            "with action='release' and a reason. The user can also "
+            "say @easy."
+        )
+        return "\n\n".join(lines)
+
+    def start_handshake(self):
+        if self.voice != "strong":
+            return None
+        slots = (
+            self._retrieve(self.ws, self.reason or "task state")
+            if self.ws is not None else []
+        )
+        return self._handoff_text(
+            self.ws, "", slots, self._rulings()
+        )
+
+    def markers(self) -> list[str]:
+        out = []
+        for e in self.events:
+            if e["event"] == "escalate":
+                ws_part = (
+                    f' ws={e["ws"]}' if e["ws"] is not None else ""
+                )
+                out.append(
+                    '[SWITCHBOARD: ESCALATE reason="'
+                    + e["reason"].replace('"', "'")
+                    + '"' + ws_part + "]"
+                )
+            elif e["event"] == "fail_open":
+                out.append(
+                    "[strong voice unavailable]\n"
+                    "[SWITCHBOARD: RELEASE]"
+                )
+            else:
+                out.append("[SWITCHBOARD: RELEASE]")
+        return out
+
+
+def _upstream_completion(
+    convo: list[dict], control, tools=None, model=None
+):
     kwargs = {
-        "model": _UPSTREAM_MODEL,
+        "model": model or _UPSTREAM_MODEL,
         "messages": convo,
         "timeout": _bounded_timeout(_UPSTREAM_TIMEOUT_S, control),
     }
@@ -1220,7 +1554,12 @@ def _run_tool_loop(
             mode="autonomous" if autonomous else "interactive",
             run_id=run_id,
         )
+    turn_id = run_id or uuid.uuid4().hex[:16]
+    sb = _Switchboard(messages, turn_id, control)
     convo = [_system_message(messages, autonomous)] + list(messages)
+    handshake = sb.start_handshake()
+    if handshake is not None:
+        convo.append({"role": "system", "content": handshake})
     tools = _get_tools() + [_EXTEND_BUDGET_TOOL]
     if policy.enabled:
         tools = tools + [_SELF_PROMPT_TOOL]
@@ -1230,6 +1569,41 @@ def _run_tool_loop(
     budget = _RoundBudget(_MAX_TOOL_ROUNDS, _HARD_ROUND_CEILING)
     nudged = False
     stop_reason = "budget"
+
+    def _finish(resp):
+        marks = sb.markers()
+        if marks:
+            msg = resp.choices[0].message
+            text = msg.content or ""
+            msg.content = (
+                (text + "\n\n" if text else "") + "\n\n".join(marks)
+            )
+        resp.larkos_voice_model = sb.model()
+        return resp
+
+    def _call(tools=None):
+        try:
+            return _upstream_completion(
+                convo, control, tools=tools, model=sb.model()
+            )
+        except (_RequestCancelled, _RequestDeadline):
+            raise
+        except Exception as e:
+            if sb.voice != "strong":
+                raise
+            sb.fail_open(e)
+            convo.append({
+                "role": "system",
+                "content": (
+                    "[switchboard] The strong voice is unavailable; "
+                    "the daily voice continues this task. Finalize "
+                    "with what you have."
+                ),
+            })
+            return _upstream_completion(
+                convo, control, tools=tools, model=_UPSTREAM_MODEL
+            )
+
     while budget.left > 0:
         control.check()
         if controller and controller.deadline_passed():
@@ -1263,13 +1637,13 @@ def _run_tool_loop(
                 "content": nudge,
             })
             nudged = True
-        resp = _upstream_completion(convo, control, tools=tools)
+        resp = _call(tools)
         if controller:
             controller.add_usage(resp, convo)
         msg = resp.choices[0].message
         if not msg.tool_calls:
             control.check()
-            return resp
+            return _finish(resp)
         native = [
             tc for tc in msg.tool_calls
             if tc.function.name.startswith("larkos_")
@@ -1315,10 +1689,12 @@ def _run_tool_loop(
         service_calls = [
             (tc, args) for tc, args in native_calls
             if tc.function.name not in (
-                "larkos_extend_budget", "larkos_self_prompt"
+                "larkos_extend_budget", "larkos_self_prompt",
+                "larkos_switchboard",
             )
         ]
         follow_up = None
+        switch_injection = None
         with ThreadPoolExecutor(
             max_workers=min(
                 _MAX_PARALLEL_TOOLS, len(service_calls) or 1
@@ -1337,6 +1713,8 @@ def _run_tool_loop(
                         # fresh headroom: the next low-budget
                         # approach should nudge again
                         nudged = False
+                elif tc.function.name == "larkos_switchboard":
+                    result, switch_injection = sb.handle(args)
                 elif (
                     tc.function.name == "larkos_self_prompt"
                     and controller
@@ -1389,6 +1767,11 @@ def _run_tool_loop(
                      f"unknown tool: {tc.function.name}"}
                 ),
             })
+        if switch_injection is not None:
+            convo.append({
+                "role": "system",
+                "content": switch_injection,
+            })
         control.check()
         if pending:
             # yield to the client: unexecuted external calls ride
@@ -1396,7 +1779,9 @@ def _run_tool_loop(
             # resolved in this process's convo only - the client's
             # follow-up carries the external results and this
             # request's transcript is rebuilt from scratch anyway.
-            return resp
+            # Switchboard markers still ride on the reply, so the
+            # voice change survives the client handoff.
+            return _finish(resp)
         if follow_up is not None:
             # granted continuation: the model's own follow-up
             # enters as the next user message, after this round's
@@ -1428,7 +1813,7 @@ def _run_tool_loop(
         "role": "system",
         "content": final_note,
     })
-    return _upstream_completion(convo, control)
+    return _finish(_call())
 
 
 def _consume_task_result(task: asyncio.Task) -> None:
@@ -1622,7 +2007,9 @@ async def chat_completions(req: Request):
         "usage": (
             usage.model_dump() if usage is not None else None
         ),
-        "larkos_upstream_model": _UPSTREAM_MODEL,
+        "larkos_upstream_model": getattr(
+            resp, "larkos_voice_model", _UPSTREAM_MODEL
+        ),
     }
     if tool_calls:
         return JSONResponse(
@@ -1640,6 +2027,10 @@ def index() -> dict:
         "service": "Larkos OpenAI Frontend",
         "upstream_model": _UPSTREAM_MODEL,
         "upstream_base_url": _UPSTREAM_BASE_URL,
+        "switchboard": {
+            "strong_model": _STRONG_MODEL,
+            "routes_file": _ROUTES_FILE,
+        },
         "endpoints": [
             "POST /v1/chat/completions",
             "GET  /v1/models",

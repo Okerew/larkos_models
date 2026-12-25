@@ -462,3 +462,9 @@ WM_COMMIT_BLEND = {
 
 WM_COMMIT_IMPORTANCE_FLOOR = 0.5
 WM_DEFAULT_ALPHA = 0.5
+
+# One journal line per switchboard mode change, never per message.
+# The frontend router fills this in, the api only records it.
+SWITCHBOARD_JOURNAL_TEMPLATE = (
+    "Switchboard {event}: voice={voice} reason={reason} ws={ws}"
+)

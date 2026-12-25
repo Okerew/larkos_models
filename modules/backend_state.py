@@ -7,6 +7,7 @@ import numpy as np
 import os
 
 import modules.backend.memory as memory
+from modules.backend import hygiene
 import modules.backend.meta as meta
 import modules.backend.decision_path as decision_path
 import modules.backend.neuron_managment.core as neuron_mgmt
@@ -364,6 +365,18 @@ class BackendState:
     def _wm_pool_path(self, filename: str) -> str:
         base = os.path.splitext(filename)[0]
         return base + "_wm_pool.bin"
+
+    def hygiene_locate(self, timestamp: int) -> list:
+        return hygiene.locate(self.mem_sys, int(timestamp))
+
+    def hygiene_reencode(self, timestamp: int, vector) -> dict:
+        return hygiene.reencode(self.mem_sys, int(timestamp), vector)
+
+    def hygiene_remove(self, timestamp: int) -> dict:
+        res = hygiene.remove(self.mem_sys, int(timestamp))
+        if res.get("status") == "removed":
+            self._refresh_neurons_export()
+        return res
 
     def save_memory(self, filename: str = "memory.bin"):
         self.lib.saveMemorySystem(self.mem_sys, filename.encode())
@@ -1158,6 +1171,7 @@ class BackendState:
                 s = ws.slots[out_idx[i]]
                 hits.append({
                     "label": self._wm_label(s.label),
+                    "text": self._wm_label(s.text),
                     "score": round(float(out_score[i]), 6),
                     "importance": round(float(s.importance), 6),
                     "step_tag": int(s.step_tag),
