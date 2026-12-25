@@ -193,6 +193,23 @@ class LarkosService:
         with self.lock:
             return self.reminiscence.dedupe_templates(dry_run=dry_run)
 
+    def journal_record(self, text: str) -> dict:
+        # journal-only write: no C-side slot, the text still joins
+        # recall as a ghost entry when nothing live matches
+        text = str(text or "").strip()
+        if not text:
+            return {"status": "error", "error": "text required"}
+        with self.lock:
+            step = memory_journal.next_timestamp(self.backend)
+            emb = self._wm_encode(text)
+            memory_journal.record(step, text, emb)
+            journal_result = memory_journal.save()
+        return {
+            "status": "recorded",
+            "step": step,
+            "journal": journal_result,
+        }
+
     def infer(self, text: str, steps: int = 1) -> dict:
         steps = max(1, min(int(steps), 10))
         with self.lock:

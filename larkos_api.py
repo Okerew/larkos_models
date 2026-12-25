@@ -286,6 +286,17 @@ def wm_status() -> dict:
     return get_service().wm_status()
 
 
+class JournalRecordRequest(BaseModel):
+    text: str = Field(..., min_length=1)
+
+
+@app.post("/journal/record")
+def journal_record(req: JournalRecordRequest) -> dict:
+    # generic journal append for infrastructure beside the service
+    # (switchboard mode changes); no routing logic lives here
+    return get_service().journal_record(req.text)
+
+
 class VisionRequest(BaseModel):
     """Vision organ: capture, search (text or image), forget,
     reindex, status. Level-0 perception only - frozen encoder plus
@@ -975,6 +986,69 @@ _NATIVE_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "larkos_switchboard",
+            "description": (
+                "Dual-voice router: hand a genuinely hard task to "
+                "the strong voice, or release it back to the daily "
+                "voice. Executed by the frontend loop itself, not "
+                "the memory service. Escalation is YOUR decision - "
+                "no organ, threshold or regex triggers it. Before "
+                "escalating: write the exact intermediate state to "
+                "larkos_wm_workspace slots (importance >= 0.5), "
+                "commit durable facts, then call action='escalate' "
+                "with a one-clause reason, the workspace_id and a "
+                "short consult letter (task, done, uncertain, why "
+                "hard, what counts as done). The strong voice "
+                "continues THIS request with the workspace and "
+                "core rulings recalled, and stays until "
+                "action='release' closes the hard subtask. The "
+                "router appends the [SWITCHBOARD: ...] marker to "
+                "the reply and journals the mode change - never "
+                "write the marker yourself. The user can force "
+                "voices with @hard / @easy. Escalate for "
+                "difficulty, never for comfort; unnamed escalations "
+                "are refused."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["escalate", "release"],
+                        "description":
+                            "escalate = strong voice takes over, "
+                            "release = back to the daily voice",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description":
+                            "One clause naming the difficulty "
+                            "(required for escalate) or what closed "
+                            "the hard subtask (release)",
+                    },
+                    "ws": {
+                        "type": "integer",
+                        "description":
+                            "escalate: workspace_id holding the "
+                            "exact intermediate state",
+                    },
+                    "letter": {
+                        "type": "string",
+                        "description":
+                            "escalate: consult letter - task, what "
+                            "is done, what is uncertain, why it is "
+                            "hard, what would count as done. "
+                            "Exactness lives in the slots, brevity "
+                            "here",
+                    },
+                },
+                "required": ["action", "reason"],
+            },
+        },
+    },
 ]
 
 _USAGE = (
@@ -1002,7 +1076,10 @@ _USAGE = (
     "asserting that memory already supports a claim. Use "
     "wm_workspace for exact intermediate state within a task "
     "(positions, step-by-step plans) and commit its slots when the "
-    "verdict is durable. Use train "
+    "verdict is durable. larkos_switchboard is run by the frontend "
+    "router, not this server: escalate a genuinely hard task to the "
+    "strong voice (exact state in wm_workspace first, reason and ws "
+    "required) and release when the hard subtask closes. Use train "
     "sparingly: it fine-tunes the live model on your texts (1-3 "
     "epochs; a backup of the previous state is kept in backups/). "
     "Batch independent calls: every tool call issued in one "
@@ -1131,6 +1208,7 @@ def index() -> dict:
             "POST /memory/hygiene/remove    {timestamp}",
             "POST /wm/workspace       {op, ...} allocated working memory",
             "GET  /wm/status          workspace pool overview",
+            "POST /journal/record     {text} journal-only append",
             "POST /organ             {op, ...} subsystem organ read/act surface",
             "POST /vision            {action, ...} vision organ: capture/search/forget/reindex/status",
             "GET  /tools              native + external tool schemas",
