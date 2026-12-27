@@ -169,6 +169,20 @@ _RECALL_TOP_K = int(os.environ.get("LARKOS_RECALL_TOP_K", "5"))
 _REQUEST_TIMEOUT_S = float(
     os.environ.get("LARKOS_REQUEST_TIMEOUT_S", "600")
 )
+
+# Dec 27 2026 freeze fix: reasoning models routed via OpenRouter
+# (z-ai/glm-5.3-flash) can burn ~85k tokens / minutes per round in
+# the invisible reasoning channel and return EMPTY content with
+# finish_reason=length -> the loop ends with no text and the chat
+# looks frozen. Cap the reasoning channel with the OpenRouter
+# unified "reasoning" param (extra_body). Set the env var to 0 to
+# disable the cap entirely (e.g. for an upstream that rejects it).
+_UPSTREAM_MAX_TOKENS = int(
+    os.environ.get("LARKOS_UPSTREAM_MAX_TOKENS", "64000")
+)
+_UPSTREAM_REASONING_MAX_TOKENS = int(
+    os.environ.get("LARKOS_UPSTREAM_REASONING_MAX_TOKENS", "16000")
+)
 _UPSTREAM_TIMEOUT_S = float(
     os.environ.get("LARKOS_UPSTREAM_TIMEOUT_S", "120")
 )
@@ -177,7 +191,7 @@ _UPSTREAM_MAX_RETRIES = int(
 )
 _DISCONNECT_POLL_S = 0.5
 _API_BASE = os.environ.get(
-    "LARKOS_API_BASE", "http://127.0.0.1.36:8420"
+    "LARKOS_API_BASE", "http://127.0.0.1:8420"
 )
 
 # tool results ride back to the upstream model as plain strings;
@@ -656,13 +670,16 @@ def _system_message(messages: list[dict], autonomous: bool = False) -> dict:
         "slots and drops only confabulated ones that carry no text; "
         "commit(workspace_id) is the ONLY "
         "persistence path - it moves slots with importance >= 0.5 "
-        "into long-term memory with journal text; discard(workspace_id"
+        "into long-term memory with journal text, and a full commit "
+        "releases the task workspace; discard(workspace_id"
         ") drops a slot or the workspace; replay(workspace_id, "
         "from_step) re-derives slot history from step tags. There is "
         "no read op: never dump a workspace into context, retrieve or "
         "replay the parts you need. Workspaces are sequential: at "
         "most 2 task workspaces at once, so commit or discard before "
-        "allocating another.\n"
+        "allocating another - a refused allocate lists the occupying "
+        "task workspace ids, discard one of those instead of "
+        "retrying.\n"
         "- larkos_organ(op, ...): opcode-dispatched read/act "
         "surface over the subsystem organs. ops: sense (paired infer "
         "+ raw fused vector + full emotional state, resonance, debt), "
@@ -726,6 +743,21 @@ def _system_message(messages: list[dict], autonomous: bool = False) -> dict:
         "- Use check_consistency only when you are about to claim "
         "memory supports something and the injected memories leave "
         "doubt.\n"
+        "- Use larkos_wm_workspace (working memory) for any task "
+        "that needs you to hold several things in your head at "
+        "once - harder tasks where the state clearly has to stay "
+        "together across steps: chess and other board games, "
+        "programming and refactoring, math and physics problems. "
+        "Allocate a workspace, write intermediate state into "
+        "labelled slots, retrieve or replay the parts you need, "
+        "and commit or discard when done.\n"
+        "- Use larkos_switchboard when you are struggling with a "
+        "task: you cannot find an answer, cannot see another "
+        "solution after everything you tried, or you have failed "
+        "and are about to produce a solution anyway. Write the "
+        "exact intermediate state to working memory first, then "
+        "escalate to the strong voice with a clear consult letter "
+        "and release it when the hard subtask is done.\n"
         "- Use the hygiene tools (larkos_memory_locate, "
         "larkos_memory_reencode, larkos_memory_remove) only when the "
         "user explicitly asks to inspect, rewrite or forget a "
@@ -769,6 +801,7 @@ def _system_message(messages: list[dict], autonomous: bool = False) -> dict:
         "the organ when internal state matters to the answer or the "
         "user asks about it; every op lands in the journal, so do "
         "not spam it.\n"
+        "- NEVER write a tool call as literal text in your reply (no <larkos_...> XML/attribute text) - emit real tool calls via the function-call channel only; a text-call is NOT executed and just leaks markup into the chat. "
         "- Be economical: each tool call costs time and context. "
         "When the injected memories plus the conversation are "
         "enough, just answer with no tool calls at all.\n"
@@ -789,11 +822,14 @@ def _system_message(messages: list[dict], autonomous: bool = False) -> dict:
         "commit a workspace; train then infer or recall expecting the "
         "trained state; or any call whose arguments need another "
         "call's result. Wait for the result and use the next round.\n"
-        "- When the budget runs low a system nudge says so: "
-        "spend the last rounds finalizing (memorize partial "
-        "state, then answer), or call larkos_extend_budget with "
-        "a reason when the task genuinely needs more serial "
-        "work.",
+        "- Watch your remaining rounds yourself and do not wait "
+        "for the low-budget nudge or forget this: when the task "
+        "still has serial work left and your budget is starting "
+        "to run out, call larkos_extend_budget with a reason "
+        "right away (in its own round) instead of rushing or "
+        "stopping early. If the task can be finalized instead, "
+        "spend the last rounds on that (memorize partial state, "
+        "then answer).",
     ]
     external = [
         t["function"] for t in _get_tools()
@@ -1488,6 +1524,47 @@ class _Switchboard:
         return out
 
 
+_TEXT_CALL_RE = re.compile(
+    r"<(larkos_[a-z_]+)\s+([^>]*?)/?>", re.DOTALL
+)
+
+
+def _parse_text_tool_calls(content: str) -> list:
+    """
+    Dec 27 2026: the upstream model sometimes writes a tool call as
+    literal text in the message body (e.g. <larkos_wm_workspace
+    op="retrieve" query="...">) instead of emitting a real OpenAI
+    tool_call. The loop then sees no tool_calls, nothing executes
+    and the raw XML lands in the chat. Convert those text-call
+    blocks into real tool-call objects so the loop executes them.
+    key="value" attributes only; JSON-ish values tolerated.
+    """
+    calls = []
+    for m in _TEXT_CALL_RE.finditer(content or ""):
+        name, attr_src = m.group(1), m.group(2)
+        args: dict = {}
+        for kv in re.finditer(
+            r"(\w+)\s*=\s*(\"([^\"]*)\"|'([^']*)'|\S+)",
+            attr_src or "",
+        ):
+            key = kv.group(1)
+            val = kv.group(3) if kv.group(3) is not None else (
+                kv.group(4) if kv.group(4) is not None else kv.group(2)
+            )
+            try:
+                args[key] = json.loads(val)
+            except (json.JSONDecodeError, TypeError):
+                args[key] = val
+        calls.append(
+            {
+                "id": "textcall_" + uuid.uuid4().hex[:12],
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }
+        )
+    return calls
+
+
 def _upstream_completion(
     convo: list[dict], control, tools=None, model=None
 ):
@@ -1498,6 +1575,14 @@ def _upstream_completion(
     }
     if tools is not None:
         kwargs["tools"] = tools
+    if _UPSTREAM_MAX_TOKENS > 0:
+        kwargs["max_tokens"] = _UPSTREAM_MAX_TOKENS
+    if _UPSTREAM_REASONING_MAX_TOKENS > 0:
+        kwargs["extra_body"] = {
+            "reasoning": {
+                "max_tokens": _UPSTREAM_REASONING_MAX_TOKENS
+            }
+        }
     return _upstream().chat.completions.create(**kwargs)
 
 
@@ -1641,6 +1726,24 @@ def _run_tool_loop(
         if controller:
             controller.add_usage(resp, convo)
         msg = resp.choices[0].message
+        # rescue: literal text tool calls -> real tool calls
+        _rescued = _parse_text_tool_calls(msg.content or "")
+        if _rescued and not msg.tool_calls:
+            import openai as _oa
+            msg.tool_calls = [
+                _oa.types.chat.chat_completion_message_tool_call
+                .ChatCompletionMessageToolCall(
+                    id=tc["id"],
+                    type="function",
+                    function=_oa.types.chat.chat_completion_message_tool_call
+                    .Function(
+                        name=tc["function"]["name"],
+                        arguments=tc["function"]["arguments"],
+                    ),
+                )
+                for tc in _rescued
+            ]
+            msg.content = _TEXT_CALL_RE.sub("", msg.content or "")
         if not msg.tool_calls:
             control.check()
             return _finish(resp)

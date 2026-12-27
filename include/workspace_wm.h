@@ -10,7 +10,7 @@
 #define WM_TASK_CAP 2
 #define WM_MAX_SLOTS 64
 #define WM_MAX_LINKS 128
-#define WM_LABEL_SIZE 64
+#define WM_LABEL_SIZE 128
 #define WM_TEXT_SIZE 256
 #define WM_HISTORY_SIZE 256
 #define WM_SEED_K 8
@@ -26,7 +26,9 @@
 #define WM_DEFAULT_ALPHA 0.5f
 
 #define WM_POOL_MAGIC 0x574d504cu /* 'WMPL' */
-#define WM_POOL_VERSION 1u
+/* v2: WM_LABEL_SIZE grew 64 -> 128 so full labels store and match
+ * without truncation, old-layout pool files are rejected on load */
+#define WM_POOL_VERSION 2u
 
 #define WM_OK 0
 #define WM_ERR_ARGS -1

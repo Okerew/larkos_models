@@ -128,6 +128,12 @@ def bind(lib: CDLL, max_neurons: int):
     ]
     lib.triggerEmotion.restype = None
 
+    lib.syncAffectFromEmotions.argtypes = [
+        POINTER(EmotionalSystem),
+        POINTER(AffectiveSystem),
+    ]
+    lib.syncAffectFromEmotions.restype = None
+
     lib.updateEmotionalMemory.argtypes = [POINTER(EmotionalSystem)]
     lib.updateEmotionalMemory.restype  = None
 

@@ -934,6 +934,7 @@ void detectEmotionalTriggers(EmotionalSystem *system, Neuron *neurons,
                              unsigned int timestamp, float satisfaction,
                              AffectiveSystem *aff_sys,
                              SocialSystem *social_sys);
+void syncAffectFromEmotions(EmotionalSystem *system, AffectiveSystem *aff_sys);
 void applyEmotionalProcessing(EmotionalSystem *system, Neuron *neurons,
                               int num_neurons, float *input_tensor,
                               float learning_rate, float plasticity,

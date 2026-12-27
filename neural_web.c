@@ -8876,6 +8876,84 @@ void detectEmotionalTriggers(EmotionalSystem *system, Neuron *neurons,
   updateEmotionalMemory(system);
 }
 
+/* Sync the affective state from the current emotion intensities without
+ * touching neurons or embeddings. This is the emotion->affect bridge that
+ * applyEmotionalProcessing performs as a side effect of its training-only
+ * neuron modulation; standalone triggers (organ feel trigger, inference)
+ * never reach it, so a saturated emotion left the affect state untouched.
+ * Called after triggerEmotion by the Python backend. */
+void syncAffectFromEmotions(EmotionalSystem *system, AffectiveSystem *aff_sys) {
+  if (!system || !aff_sys) {
+    return;
+  }
+
+  float love_intensity =
+      sanitize(system->emotions[EMOTION_LOVE].intensity, 0.0f, 1.0f, 0.0f);
+  float hate_intensity =
+      sanitize(system->emotions[EMOTION_HATE].intensity, 0.0f, 1.0f, 0.0f);
+
+  float emotional_conflict = love_intensity * hate_intensity;
+  float emotional_clarity = fabsf(love_intensity - hate_intensity);
+  float total_emotional_energy = love_intensity + hate_intensity;
+
+  float trust_intensity = 0.0f;
+  float fear_intensity = 0.0f;
+  float joy_intensity = 0.0f;
+  float sadness_intensity = 0.0f;
+  float disgust_intensity = 0.0f;
+  float anticipation_intensity = 0.0f;
+
+  if (love_intensity > 0.15f) {
+    trust_intensity = love_intensity * (0.6f + emotional_clarity * 0.3f);
+    joy_intensity = love_intensity * (0.5f - emotional_conflict * 0.4f);
+    anticipation_intensity =
+        love_intensity * 0.4f * (1.0f - hate_intensity * 0.5f);
+  }
+
+  if (hate_intensity > 0.15f) {
+    disgust_intensity = hate_intensity * (0.5f + emotional_clarity * 0.3f);
+    fear_intensity = hate_intensity * (0.4f + emotional_conflict * 0.4f);
+    sadness_intensity = hate_intensity * (0.3f + love_intensity * 0.2f);
+    anticipation_intensity +=
+        hate_intensity * 0.3f * (1.0f - love_intensity * 0.3f);
+  }
+
+  if (emotional_conflict > 0.2f) {
+    fear_intensity += emotional_conflict * 0.6f;
+    anticipation_intensity += emotional_conflict * 0.4f;
+    sadness_intensity += emotional_conflict * 0.3f;
+  }
+
+  float positive_valence = love_intensity + joy_intensity + trust_intensity;
+  float negative_valence =
+      hate_intensity + fear_intensity + sadness_intensity + disgust_intensity;
+  float net_valence = positive_valence - negative_valence;
+
+  float arousal = total_emotional_energy * 0.7f + emotional_conflict * 0.8f +
+                  anticipation_intensity * 0.5f;
+
+  aff_sys->current_state.valence =
+      aff_sys->current_state.valence * 0.6f + net_valence * 0.4f;
+  aff_sys->current_state.valence =
+      fmaxf(-1.0f, fminf(1.0f, aff_sys->current_state.valence));
+  aff_sys->current_state.arousal =
+      aff_sys->current_state.arousal * 0.6f + arousal * 0.4f;
+  aff_sys->current_state.arousal =
+      fmaxf(0.0f, fminf(1.0f, aff_sys->current_state.arousal));
+
+  float complexity_factor =
+      emotional_conflict * 4.0f + total_emotional_energy * 0.3f;
+  aff_sys->current_state.complexity =
+      aff_sys->current_state.complexity * 0.85f + complexity_factor * 0.15f;
+
+  float dominance = sanitize(0.5f + (love_intensity - hate_intensity) * 0.3f,
+                             0.0f, 1.0f, 0.5f);
+  aff_sys->current_state.dominance =
+      aff_sys->current_state.dominance * 0.7f + dominance * 0.3f;
+  aff_sys->current_state.dominance =
+      fmaxf(0.0f, fminf(1.0f, aff_sys->current_state.dominance));
+}
+
 void applyEmotionalProcessing(EmotionalSystem *system, Neuron *neurons,
                               int num_neurons, float *input_tensor,
                               float learning_rate, float plasticity,
@@ -13355,40 +13433,41 @@ void systemFallbackCheck(
     }
   }
 
-health_update: {
-  clock_t end_time = clock();
-  double check_duration = ((double)(end_time - start_time)) / CLOCKS_PER_SEC;
-  // updateHealthMetrics now owns total_checks/failed_checks/total_check_time
-  // and min/max, so this block no longer duplicates them (the old code
-  // incremented total_checks twice and never accumulated total_check_time).
-  updateHealthMetrics(check_passed, check_duration);
+health_update:
+  {
+    clock_t end_time = clock();
+    double check_duration = ((double)(end_time - start_time)) / CLOCKS_PER_SEC;
+    // updateHealthMetrics now owns total_checks/failed_checks/total_check_time
+    // and min/max, so this block no longer duplicates them (the old code
+    // incremented total_checks twice and never accumulated total_check_time).
+    updateHealthMetrics(check_passed, check_duration);
 
-  if (check_passed) {
-    health_metrics.successful_checks++;
+    if (check_passed) {
+      health_metrics.successful_checks++;
+    }
+
+    if (step % 1000 == 0) {
+      printSystemHealthReport();
+
+      printf("System Health Summary (Step %d):\n", step);
+      printf("  Success Rate: %.2f%% (%lu/%lu)\n",
+             (double)health_metrics.successful_checks /
+                 health_metrics.total_checks * 100.0,
+             health_metrics.successful_checks, health_metrics.total_checks);
+      printf("  Average Check Time: %.6f seconds\n",
+             health_metrics.total_check_time / health_metrics.total_checks);
+      printf("  Corrections Made: Neurons=%lu, Connections=%lu, Weights=%lu\n",
+             health_metrics.neuron_corrections,
+             health_metrics.connection_corrections,
+             health_metrics.weight_corrections);
+      printf(
+          "  Critical Events: Segfaults=%lu, FPEs=%lu, Critical Failures=%lu\n",
+          health_metrics.segfaults_recovered, health_metrics.fpe_recovered,
+          health_metrics.critical_failures);
+    }
+
+    segfault_occurred = false;
   }
-
-  if (step % 1000 == 0) {
-    printSystemHealthReport();
-
-    printf("System Health Summary (Step %d):\n", step);
-    printf("  Success Rate: %.2f%% (%lu/%lu)\n",
-           (double)health_metrics.successful_checks /
-               health_metrics.total_checks * 100.0,
-           health_metrics.successful_checks, health_metrics.total_checks);
-    printf("  Average Check Time: %.6f seconds\n",
-           health_metrics.total_check_time / health_metrics.total_checks);
-    printf("  Corrections Made: Neurons=%lu, Connections=%lu, Weights=%lu\n",
-           health_metrics.neuron_corrections,
-           health_metrics.connection_corrections,
-           health_metrics.weight_corrections);
-    printf(
-        "  Critical Events: Segfaults=%lu, FPEs=%lu, Critical Failures=%lu\n",
-        health_metrics.segfaults_recovered, health_metrics.fpe_recovered,
-        health_metrics.critical_failures);
-  }
-
-  segfault_occurred = false;
-}
 }
 
 DatasetLoader *createDatasetLoader(const char *filename, int batch_size) {
