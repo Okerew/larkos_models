@@ -358,6 +358,9 @@ int writeSlot(WorkspacePool *pool, unsigned int id, const char *label,
       if (ws->slots[i].importance < ws->slots[worst].importance)
         worst = i;
     idx = worst;
+    // evict through wmDropSlot so links aimed at the old slot die
+    // with it instead of dangling onto the replacement
+    wmDropSlot(ws, idx);
   }
   WMSlot *s = &ws->slots[idx];
   strncpy(s->label, label, WM_LABEL_SIZE - 1);

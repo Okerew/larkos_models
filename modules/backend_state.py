@@ -1006,6 +1006,15 @@ class BackendState:
             c_float(trigger_strength),
             c_uint(self._step_counter),
         )
+        # Bridge the updated emotion intensities into the affective
+        # state. triggerEmotion only writes the EmotionalSystem; the
+        # valence/arousal/complexity fold used to live only inside
+        # applyEmotionalProcessing, which runs solely in the training
+        # loop - so an organ-level trigger left the affect state inert.
+        self.lib.syncAffectFromEmotions(
+            self.emo_sys,
+            self.aff_sys,
+        )
         return self.get_emotional_state()
 
     def compute_mask_intensity(self, person_id: int = 0) -> dict:

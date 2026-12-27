@@ -39,6 +39,8 @@ from modules.config import (
     WM_ERR_LOW_IMP,
     WM_TASK_CAP,
     WM_KIND_BY_NAME,
+    WM_KIND_TASK,
+    WM_LABEL_SIZE,
     WM_DEFAULT_ALPHA,
     WM_COMMIT_BLEND,
     WM_COMMIT_IMPORTANCE_FLOOR,
@@ -549,7 +551,21 @@ class LarkosService:
         qv = self._wm_query_vec(p.get("query"))
         res = self.backend.wm_allocate(kind, qv)
         if res["rc"] < 0:
-            return self._wm_err(res["rc"])
+            extra = {}
+            if res["rc"] == WM_ERR_NO_SPACE:
+                # name the occupants so the caller discards a real
+                # workspace instead of retrying allocate blind
+                st = self.backend.wm_status()
+                extra = {
+                    "task_count": st.get("task_count", 0),
+                    "task_cap": st.get("task_cap", WM_TASK_CAP),
+                    "task_workspaces": [
+                        w["workspace_id"]
+                        for w in st.get("workspaces", [])
+                        if w["kind"] == "task"
+                    ],
+                }
+            return self._wm_err(res["rc"], **extra)
         return {
             "status": "allocated",
             "workspace_id": res["rc"],
@@ -768,7 +784,13 @@ class LarkosService:
             )
         wanted = p.get("labels")
         if wanted:
-            want = set(str(x) for x in wanted)
+            # storage truncates labels to WM_LABEL_SIZE - 1 bytes,
+            # so match wanted labels in that same full stored form
+            want = {
+                str(x).encode()[:WM_LABEL_SIZE - 1]
+                .decode(errors="replace")
+                for x in wanted
+            }
             slots = [s for s in slots if s["label"] in want]
         floor = WM_COMMIT_IMPORTANCE_FLOOR
         selected = [s for s in slots if s["importance"] >= floor]
@@ -804,6 +826,15 @@ class LarkosService:
                 "text": journal_text[:200],
             })
             step += 1
+        released = False
+        ws = self.backend._wm_find(ws_id)
+        if ws is not None and int(ws.kind) == WM_KIND_TASK:
+            # a full commit (or one that empties the workspace) is
+            # terminal for a task scratchpad - release the pool slot
+            # so the next allocate does not hit the cap
+            if not wanted or not self.backend.wm_slots(ws_id):
+                self.backend.wm_destroy(ws_id)
+                released = True
         journal_result = memory_journal.save()
         mem_result = self.backend.save_memory(self._wm_mem_path())
         return {
@@ -813,6 +844,7 @@ class LarkosService:
             "blend": blend,
             "committed": committed,
             "skipped": skipped,
+            "workspace_released": released,
             "journal": journal_result,
             "memory": mem_result.get("status"),
         }
