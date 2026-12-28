@@ -366,6 +366,10 @@ class BackendState:
         base = os.path.splitext(filename)[0]
         return base + "_wm_pool.bin"
 
+    def _imagination_path(self, filename: str) -> str:
+        base = os.path.splitext(filename)[0]
+        return base + "_imagination.bin"
+
     def hygiene_locate(self, timestamp: int) -> list:
         return hygiene.locate(self.mem_sys, int(timestamp))
 
@@ -378,12 +382,32 @@ class BackendState:
             self._refresh_neurons_export()
         return res
 
+    def save_imagination(self, filename: str = "memory.bin") -> dict:
+        return imagination.save_system(
+            self.imag_sys, self._imagination_path(filename)
+        )
+
+    def load_imagination(self, filename: str = "memory.bin") -> dict:
+        path = self._imagination_path(filename)
+        if not os.path.exists(path):
+            return {
+                "status": "missing",
+                "file": path,
+                "note": "keeping initialized imagination defaults",
+            }
+        return imagination.load_system(self.imag_sys, path)
+
     def save_memory(self, filename: str = "memory.bin"):
         self.lib.saveMemorySystem(self.mem_sys, filename.encode())
         self.lib.saveWorkspacePool(
             self.wm_pool, self._wm_pool_path(filename).encode()
         )
-        return {"status": "saved", "file": filename}
+        imagination_result = self.save_imagination(filename)
+        return {
+            "status": "saved",
+            "file": filename,
+            "imagination": imagination_result,
+        }
 
     def load_memory(self, filename: str = "memory.bin"):
         self.lib.freeMemorySystem(self.mem_sys)
@@ -394,7 +418,12 @@ class BackendState:
             if restored:
                 self.lib.freeWorkspacePool(self.wm_pool)
                 self.wm_pool = restored
-        return {"status": "loaded", "file": filename}
+        imagination_result = self.load_imagination(filename)
+        return {
+            "status": "loaded",
+            "file": filename,
+            "imagination": imagination_result,
+        }
 
     def save_network_states(self):
         self.lib.saveNetworkStates(self.state_history, self._history_count)
@@ -617,13 +646,27 @@ class BackendState:
         }
 
     def apply_imagination_to_decision(self) -> dict:
-        influence = self.lib.applyImaginationToDecision(
-            self.imag_sys,
-            cast(self.neurons, POINTER(c_float)),
-            cast(self.input_tensor_c, POINTER(c_float)),
-            self.MAX_NEURONS,
-        )
-        self._refresh_neurons_export()
+        sys = self.imag_sys.contents
+        scenario = None
+        coherent = False
+        if (sys.num_scenarios > 0
+                and 0 <= sys.current_scenario < imagination.MAX_SCENARIOS):
+            scenario = sys.scenarios[sys.current_scenario]
+            coherent = bool(self.lib.isScenarioCoherent(
+                byref(scenario), c_float(sys.coherence_threshold)
+            ))
+
+        # The threshold was previously updated but never enforced. An
+        # incoherent scenario must not alter neurons or the input tensor.
+        influence = 0.0
+        if coherent:
+            influence = self.lib.applyImaginationToDecision(
+                self.imag_sys,
+                cast(self.neurons, POINTER(c_float)),
+                cast(self.input_tensor_c, POINTER(c_float)),
+                self.MAX_NEURONS,
+            )
+            self._refresh_neurons_export()
 
         if self._step_counter % 5 == 0:
             print(
@@ -649,7 +692,9 @@ class BackendState:
             deactivated = True
 
         return {
-            "status":               "ok",
+            "status":               "ok" if coherent else "skipped_incoherent",
+            "coherent":             coherent,
+            "coherence_threshold":  float(sys.coherence_threshold),
             "influence":            float(influence),
             "steps_simulated":      int(sys.steps_simulated),
             "divergence_history_idx": history_idx if scenario is not None else -1,
@@ -671,6 +716,7 @@ class BackendState:
             self.mem_sys,
             self.MAX_NEURONS,
             c_float(divergence),
+            c_float(sys.memory_influence),
         )
 
         label = (
@@ -738,6 +784,13 @@ class BackendState:
         self, outcome_index: int = 0, influence_factor: float = 1.0
     ) -> dict:
         s = self.imag_sys.contents
+        if not (s.num_scenarios > 0
+                and 0 <= s.current_scenario < imagination.MAX_SCENARIOS):
+            return {
+                "status": "skipped",
+                "reason": "no current imagination scenario",
+                "coherent": False,
+            }
         scenario = s.scenarios[s.current_scenario]
         n = max(
             0,
@@ -746,7 +799,23 @@ class BackendState:
                 imagination.MAX_OUTCOMES_PER_SCENARIO,
             ),
         )
-        idx = max(0, min(outcome_index, n - 1 if n > 0 else 0))
+        if n == 0:
+            return {
+                "status": "skipped",
+                "reason": "current scenario has no outcomes",
+                "coherent": False,
+            }
+        coherent = bool(self.lib.isScenarioCoherent(
+            byref(scenario), c_float(s.coherence_threshold)
+        ))
+        if not coherent:
+            return {
+                "status": "skipped_incoherent",
+                "coherent": False,
+                "coherence_threshold": float(s.coherence_threshold),
+                "influence_factor": 0.0,
+            }
+        idx = max(0, min(outcome_index, n - 1))
         outcome = scenario.outcomes[idx]
         self.lib.adjustNeuronsWithImagination(
             cast(self.neurons, POINTER(c_float)),
@@ -759,6 +828,8 @@ class BackendState:
             "status": "ok",
             "op": "adjust_neurons_with_imagination",
             "outcome_index": idx,
+            "coherent": coherent,
+            "coherence_threshold": float(s.coherence_threshold),
             "influence_factor": influence_factor,
         }
     
@@ -773,6 +844,7 @@ class BackendState:
             self.mem_sys,
             self.MAX_NEURONS,
             c_float(0.6),
+            c_float(self.imag_sys.contents.memory_influence),
         )
         self.lib.simulateScenario(
             problem_scenario,
@@ -784,6 +856,19 @@ class BackendState:
             cast(self.connections, POINTER(c_uint)),
             self.MAX_CONNECTIONS,
         )
+        coherent = bool(self.lib.isScenarioCoherent(
+            byref(problem_scenario),
+            c_float(self.imag_sys.contents.coherence_threshold),
+        ))
+        if not coherent:
+            return {
+                "status": "skipped_incoherent",
+                "op": "problem_solve_with_imagination",
+                "coherent": False,
+                "coherence_threshold": float(
+                    self.imag_sys.contents.coherence_threshold
+                ),
+            }
         blended = (c_float * MEMORY_VECTOR_SIZE)(*([0.0] * MEMORY_VECTOR_SIZE))
         self.lib.blendImaginedOutcomes(
             problem_scenario.outcomes,
@@ -818,6 +903,10 @@ class BackendState:
         return {
             "status":  "ok",
             "op":      "problem_solve_with_imagination",
+            "coherent": True,
+            "coherence_threshold": float(
+                self.imag_sys.contents.coherence_threshold
+            ),
             "blended": [float(blended[i]) for i in range(MEMORY_VECTOR_SIZE)],
         }
     def store_best_imagination_to_memory(self) -> dict:

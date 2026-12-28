@@ -2069,6 +2069,14 @@ int loadNetworkStates(float *neurons, float *input_tensor) {
 
 void initializeNeurons(Neuron *neurons, uint *connections, float *weights,
                        float *input_tensor) {
+  // Seed the libc RNG once per process boot so the 38 rand() call
+  // sites (imagination noise, divergence, creativity jitter) are not
+  // a fixed sequence replayed identically every restart.
+  static int rng_seeded = 0;
+  if (!rng_seeded) {
+    srand((unsigned int)time(NULL));
+    rng_seeded = 1;
+  }
   for (int i = 0; i < MAX_NEURONS; i++) {
     // Initialize state with input
     neurons[i].state = input_tensor[i % INPUT_SIZE];
@@ -9325,7 +9333,14 @@ void simulateScenario(ImaginationScenario *scenario, Neuron *neurons,
     return;
   }
 
-  memcpy(sim_inputs, input_tensor, max_neurons * sizeof(float));
+  // Only INPUT_SIZE floats exist in input_tensor (32); the caller
+  // passes max_neurons=128. Copy the valid prefix and zero the tail
+  // so the sim sees neutral (0.0) inputs for the missing elements.
+  int n_copy = max_neurons < INPUT_SIZE ? max_neurons : INPUT_SIZE;
+  memcpy(sim_inputs, input_tensor, n_copy * sizeof(float));
+  if (max_neurons > n_copy) {
+    memset(sim_inputs + n_copy, 0, (max_neurons - n_copy) * sizeof(float));
+  }
 
   // Run simulation steps
   for (int step = 0; step < steps; step++) {
