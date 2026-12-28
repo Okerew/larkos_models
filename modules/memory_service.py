@@ -52,6 +52,7 @@ from modules.config import (
 _STATE_FILES = (
     "larkos_model.pt",
     "memory.bin",
+    "memory_imagination.bin",
     "memory_journal.json",
     "network_states.json",
 )

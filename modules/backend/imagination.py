@@ -1,8 +1,10 @@
 from ctypes import (
     CDLL, Structure,
     c_float, c_uint, c_int, c_bool, c_char,
-    POINTER,
+    POINTER, create_string_buffer, memmove, sizeof, string_at,
 )
+import os
+import struct
 
 from modules.backend.memory import MemorySystem
 from modules.config import (
@@ -66,6 +68,7 @@ def bind(lib: CDLL):
         POINTER(c_float),
         POINTER(MemorySystem),
         c_int,
+        c_float,
         c_float,
     ]
     lib.createScenario.restype = ImaginationScenario
@@ -176,4 +179,66 @@ def serialize_imagination(imag_sys) -> dict:
             serialize_scenario(s.scenarios[i])
             for i in range(n)
         ],
+    }
+
+
+# Raw-state persistence is safe here because ImaginationSystem and all
+# nested scenario/outcome structs contain values only (no pointers).
+# The header prevents a struct-layout change from being mistaken for a
+# valid checkpoint after a future rebuild.
+_STATE_MAGIC = b"LARKOSIM"
+_STATE_VERSION = 1
+_STATE_HEADER = struct.Struct("<8sII")
+
+
+def save_system(imag_sys, filename: str) -> dict:
+    """Atomically persist the complete imagination state beside memory."""
+    raw = string_at(imag_sys, sizeof(ImaginationSystem))
+    tmp = f"{filename}.tmp"
+    with open(tmp, "wb") as f:
+        f.write(_STATE_HEADER.pack(
+            _STATE_MAGIC, _STATE_VERSION, len(raw)
+        ))
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, filename)
+    return {
+        "status": "saved",
+        "file": filename,
+        "version": _STATE_VERSION,
+        "state_bytes": len(raw),
+    }
+
+
+def load_system(imag_sys, filename: str) -> dict:
+    """Restore into the existing allocation, preserving its pointer.
+
+    Missing files are normal on pre-sidecar checkpoints. Incompatible
+    files are rejected before any write, leaving the initialized state
+    untouched rather than risking a shifted ctypes/C struct layout.
+    """
+    with open(filename, "rb") as f:
+        data = f.read()
+    expected = _STATE_HEADER.size + sizeof(ImaginationSystem)
+    if len(data) != expected:
+        return {
+            "status": "incompatible",
+            "file": filename,
+            "reason": f"expected {expected} bytes, got {len(data)}",
+        }
+    magic, version, state_bytes = _STATE_HEADER.unpack_from(data)
+    if (magic != _STATE_MAGIC or version != _STATE_VERSION
+            or state_bytes != sizeof(ImaginationSystem)):
+        return {
+            "status": "incompatible",
+            "file": filename,
+            "reason": "bad magic, version, or C struct size",
+        }
+    memmove(imag_sys, data[_STATE_HEADER.size:], state_bytes)
+    return {
+        "status": "loaded",
+        "file": filename,
+        "version": version,
+        "state_bytes": state_bytes,
     }

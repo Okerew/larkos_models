@@ -851,9 +851,10 @@ def _system_message(messages: list[dict], autonomous: bool = False) -> dict:
             "never inside this request. Keep external calls in "
             "their own message: on a round handed back to the "
             "client this request's transcript is rebuilt from the "
-            "re-POST, so native results batched into the same "
-            "message are executed but then dropped from the "
-            "continued conversation.\n"
+            "re-POST. Never batch native calls with external ones: "
+            "the frontend defers such native calls unexecuted and "
+            "returns only the client-owned calls, so reissue any "
+            "deferred native call after the external result.\n"
             + "\n".join(lines)
         )
     if _SELF_PROMPT_POLICY.enabled:
@@ -1765,6 +1766,39 @@ def _run_tool_loop(
             tc for tc in external
             if tc.function.name not in registered
         ]
+        if pending and (native or unknown):
+            # Never leak server-executed tool calls into the client
+            # batch.  The old path executed native calls, discarded
+            # their results with this request, and then returned the
+            # same native calls to Open WebUI as if it owned them.
+            # That both duplicated side effects and rebuilt an
+            # incomplete transcript on the next POST.  Defer the
+            # non-client calls unexecuted; the continuation can
+            # reissue them in a pure-native round after the external
+            # result arrives.
+            deferred = native + unknown
+            msg.tool_calls = pending
+            replay = [
+                {
+                    "name": tc.function.name,
+                    "arguments": tc.function.arguments,
+                }
+                for tc in deferred
+            ]
+            note = (
+                "[larkos frontend] This round also requested tools "
+                "that cannot be executed by the client. They were "
+                "NOT executed and were removed from the client batch "
+                "to keep the tool-call protocol consistent. After "
+                "the client tool result, reissue any still-needed "
+                "native calls separately; unknown calls will receive "
+                "an error. Deferred calls:\n"
+                + json.dumps(replay)
+            )
+            msg.content = (
+                (msg.content + "\n\n" if msg.content else "") + note
+            )
+            return _finish(resp)
         convo.append({
             "role":       "assistant",
             "content":    msg.content or "",
@@ -1877,13 +1911,10 @@ def _run_tool_loop(
             })
         control.check()
         if pending:
-            # yield to the client: unexecuted external calls ride
-            # back verbatim. Native results of a mixed round stay
-            # resolved in this process's convo only - the client's
-            # follow-up carries the external results and this
-            # request's transcript is rebuilt from scratch anyway.
-            # Switchboard markers still ride on the reply, so the
-            # voice change survives the client handoff.
+            # Pure-client batch: yield to Open WebUI. Mixed batches
+            # were split before any native execution above, so this
+            # request never discards a native result or asks the
+            # client to execute a server-owned larkos_* call.
             return _finish(resp)
         if follow_up is not None:
             # granted continuation: the model's own follow-up
@@ -1986,13 +2017,25 @@ async def chat_completions(req: Request):
     ))
     watcher = asyncio.create_task(_watch_disconnect(req, control))
     try:
+        # Bound the await itself, not just the worker's cooperative
+        # control.check() calls.  Without this timeout a worker stuck
+        # in an extension, SDK or executor shutdown keeps the HTTP
+        # request pending forever despite control.deadline expiring.
         done, _ = await asyncio.wait(
             {worker, watcher},
+            timeout=control.remaining(),
             return_when=asyncio.FIRST_COMPLETED,
         )
-        if control.cancelled.is_set() and worker not in done:
+        if worker not in done:
+            # A Python thread cannot be killed safely.  Detach it,
+            # prevent any further tool rounds where possible, and
+            # consume its eventual exception; most importantly, do
+            # not keep the client response hostage to that thread.
             worker.add_done_callback(_consume_task_result)
-            return JSONResponse(status_code=499, content=None)
+            if control.cancelled.is_set():
+                return JSONResponse(status_code=499, content=None)
+            control.cancelled.set()
+            raise _RequestDeadline()
         resp = await worker
         control.check()
     except asyncio.CancelledError:
