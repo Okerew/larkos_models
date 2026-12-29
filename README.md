@@ -434,8 +434,8 @@ Then just compile the neural_web.c and run the main.py file normally `python mai
 | Path | What |
 |---|---|
 | `main.py` | Entry point, runs training loop then inference |
-| `larkos_api.py` | FastAPI service: Larkos as LLM memory (port 8420) |
-| `larkos_openai_frontend.py` | OpenAI-compatible chat API (port 8421): a normal upstream LLM answers, Larkos is its memory via tools |
+| `larkos_api.py` | FastAPI service: Larkos as LLM backend with tools such as: organ, train, workspace working memory, memorize, recall and more (port 8420) |
+| `larkos_openai_frontend.py` | OpenAI-compatible chat API (port 8421): a normal upstream LLM answers, Larkos is its backend via tools |
 | `modules/` | Python core: config, model, training, runner, checkpointing, data pipeline |
 | `modules/backend/` | Reflection, identity, memory, motivation, imagination, decision paths |
 | `modules/fusion_mechanism/` | C extension for neural fusion |
